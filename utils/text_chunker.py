@@ -57,7 +57,11 @@ def _word_split(sentence: str, limit: int) -> list[str]:
 
 def _sentence_chunks(paragraph: str, limit: int) -> list[str]:
     """Split one paragraph into chunks of <= limit characters."""
-    paragraph = paragraph.strip()
+    # Flatten soft line breaks (and any run of whitespace) to a single space so
+    # the translation engine never sees a newline mid-sentence and break on it.
+    # Paragraph breaks are already handled one level up (blank lines), so this
+    # only collapses within-paragraph whitespace.
+    paragraph = re.sub(r"\s+", " ", paragraph).strip()
     if not paragraph:
         return []
     if len(paragraph) <= limit:
