@@ -5,9 +5,15 @@ Mayura accepts at most ~1,000 characters per request, so long paragraphs,
 storyboards and voiceover scripts must be split before translation and
 reassembled afterwards — without losing paragraph structure.
 
+A chunk boundary is only ever placed at the end of a sentence — never in the
+middle of one. A sentence is considered complete only at a terminal mark
+(full stop, question mark, exclamation mark, or the Indic danda । ॥). A soft
+line break inside a sentence (e.g. from a wrapped paste) is treated as part of
+that sentence, not as a boundary; only a blank line counts as a paragraph break.
+
 Strategy:
-  1. Split the input into paragraphs, keeping the newline runs between them
-     so the original layout can be restored exactly.
+  1. Split the input into paragraphs on blank lines only, keeping those blank
+     lines so paragraph structure survives.
   2. Chunk each paragraph on sentence boundaries, keeping every chunk under
      the character limit. A single over-long sentence is hard-split on word
      boundaries as a last resort.
@@ -19,8 +25,9 @@ import re
 
 # Split on sentence-ending punctuation followed by whitespace.
 _SENTENCE_SPLIT = re.compile(r"(?<=[.!?।॥])\s+")
-# Split while keeping the newline separators as their own parts.
-_PARAGRAPH_SPLIT = re.compile(r"(\n+)")
+# Treat only a BLANK LINE (two line breaks, possibly with spaces) as a paragraph
+# break — a single/soft newline stays inside the sentence so it is not a cut.
+_PARAGRAPH_SPLIT = re.compile(r"(\n[ \t]*\n\s*)")
 
 
 def _word_split(sentence: str, limit: int) -> list[str]:

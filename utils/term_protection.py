@@ -40,20 +40,27 @@ def _ordered_terms() -> list[str]:
     return sorted(seen.values(), key=len, reverse=True)
 
 
-def protect(text: str) -> tuple[str, dict[str, str]]:
-    """Replace glossary terms with placeholders. Returns (text, mapping)."""
-    mapping: dict[str, str] = {}
+def protect(text: str) -> tuple[str, dict[str, dict]]:
+    """
+    Replace glossary terms with placeholders. Returns (text, mapping).
+
+    mapping maps each placeholder to {"term": <canonical>, "surface": <as-matched>}.
+    The surface is what actually appeared in the source (its case and plural), so
+    restoration can put the word back exactly as the user wrote it.
+    """
+    mapping: dict[str, dict] = {}
     counter = 0
 
     for term in _ordered_terms():
         # \b word boundaries avoid matching inside other words (e.g. "Word" in
-        # "password"). re.escape handles terms with spaces/punctuation.
-        pattern = re.compile(r"\b" + re.escape(term) + r"\b", re.IGNORECASE)
+        # "password"). A trailing "s?" catches simple plurals ("images",
+        # "videos"). re.escape handles terms with spaces/punctuation.
+        pattern = re.compile(r"\b" + re.escape(term) + r"s?\b", re.IGNORECASE)
 
-        def _replace(_match, term=term):
+        def _replace(match, term=term):
             nonlocal counter
             placeholder = g.PLACEHOLDER.format(i=counter)
-            mapping[placeholder] = term
+            mapping[placeholder] = {"term": term, "surface": match.group(0)}
             counter += 1
             return placeholder
 
@@ -62,12 +69,17 @@ def protect(text: str) -> tuple[str, dict[str, str]]:
     return text, mapping
 
 
-def _target_value(term: str, language_key: str) -> str:
-    """Final output form for a term: a per-language override, else verbatim."""
+def _target_value(info: dict, language_key: str) -> str:
+    """
+    Final output form for a protected term:
+      - a per-language override if one is configured, otherwise
+      - the exact surface form that appeared in the source (preserves case/plural).
+    """
+    term = info["term"]
     override = g.TERM_OVERRIDES.get(term) or g.TERM_OVERRIDES.get(term.lower())
     if override and language_key in override:
         return override[language_key]
-    return term
+    return info["surface"]
 
 
 def _digit_class(d: str) -> str:
@@ -92,10 +104,10 @@ def _tolerant_pattern(placeholder: str) -> re.Pattern:
     return re.compile(re.escape(pre) + r"\s*" + num_pattern + r"\s*" + re.escape(post))
 
 
-def restore(text: str, mapping: dict[str, str], language_key: str) -> str:
+def restore(text: str, mapping: dict[str, dict], language_key: str) -> str:
     """Replace placeholders with their final term values."""
-    for placeholder, term in mapping.items():
-        value = _target_value(term, language_key)
+    for placeholder, info in mapping.items():
+        value = _target_value(info, language_key)
         pattern = _tolerant_pattern(placeholder)
         text = pattern.sub(lambda _m, value=value: value, text)
     return text
