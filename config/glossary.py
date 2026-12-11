@@ -31,11 +31,14 @@ KEEP_VERBATIM = [
     # and the word is restored exactly as written, so lowercase "text" in a
     # sentence stays lowercase. This is the list you'll grow over time.
     "AI",
+    "Artificial Intelligence",
     "Text",
     "Image",
     "Video",
-    # Tools & products
+    # Tools, products & model names
     "ChatGPT",
+    "GPT-4",
+    "GPT",
     "Microsoft Copilot",
     "Copilot",
     "Gemini",

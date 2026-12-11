@@ -12,6 +12,7 @@ On Render (start command):
     uvicorn main:app --host 0.0.0.0 --port $PORT
 """
 
+import base64
 import os
 
 # Load a local .env file during development. On Render the environment
@@ -23,14 +24,18 @@ try:
 except ImportError:
     pass
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from services.sarvam_service import SarvamClient, SarvamError
 from services import translation_service
+from services import document_service
 from utils import language_config as cfg
 from config import glossary
+
+_DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 
 # --- Configuration from environment -----------------------------------------
 
@@ -146,3 +151,83 @@ def get_glossary():
         "keep_verbatim": glossary.KEEP_VERBATIM,
         "overrides": glossary.TERM_OVERRIDES,
     }
+
+
+# --- Document mode -----------------------------------------------------------
+
+class DocumentDownloadRequest(BaseModel):
+    working_docx: str = Field(..., description="Base64 of the template DOCX.")
+    filename: str = Field(default="document.docx")
+    segments: list[dict] = Field(
+        ..., description="Segments with 'index' and final 'translated' text."
+    )
+
+
+@app.post("/api/document/translate")
+async def document_translate(
+    file: UploadFile = File(...),
+    target_language: str = Form(...),
+    style: str = Form(default=cfg.DEFAULT_STYLE),
+    protect_terms: bool = Form(default=True),
+):
+    """
+    Upload a DOCX or PDF, translate every paragraph, and return editable
+    segments plus the template DOCX (base64) to rebuild from later.
+    """
+    data = await file.read()
+    if not data:
+        raise HTTPException(status_code=400, detail="The uploaded file is empty.")
+
+    try:
+        segments, working_docx, kind = document_service.parse_document(
+            data, file.filename or ""
+        )
+    except document_service.DocumentError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+
+    client = get_client()
+    originals = [s["original"] for s in segments]
+    try:
+        translations = await translation_service.translate_segments(
+            client,
+            texts=originals,
+            target_language_key=target_language,
+            style_key=style,
+            protect_terms=protect_terms,
+        )
+    except translation_service.TranslationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+
+    for seg, translated in zip(segments, translations):
+        seg["translated"] = translated
+
+    return {
+        "filename": file.filename,
+        "kind": kind,
+        "segment_count": len(segments),
+        "characters": sum(len(o) for o in originals),
+        "segments": segments,
+        "working_docx": base64.b64encode(working_docx).decode("ascii"),
+    }
+
+
+@app.post("/api/document/download")
+def document_download(request: DocumentDownloadRequest):
+    """Apply the (edited) translations onto the template DOCX and return it."""
+    try:
+        working = base64.b64decode(request.working_docx)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid document payload.")
+
+    try:
+        result = document_service.apply_translations(working, request.segments)
+    except document_service.DocumentError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+
+    stem = (request.filename or "document").rsplit(".", 1)[0]
+    out_name = f"{stem}-translated.docx"
+    return StreamingResponse(
+        iter([result]),
+        media_type=_DOCX_MIME,
+        headers={"Content-Disposition": f'attachment; filename="{out_name}"'},
+    )
