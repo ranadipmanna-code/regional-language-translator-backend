@@ -34,12 +34,40 @@ SUPPORTED_EXTENSIONS = (".docx", ".pdf")
 # (ascii/hAnsi) is left alone, so kept-English terms (GenAI, ChatGPT) and all
 # bold / colour / heading formatting are untouched.
 #
-# "Nirmala UI" covers every major Indian script plus Latin and is the standard
-# Office Indic font (native on Windows, substituted on macOS). If Bengali ever
-# still renders with gaps on a given machine, change this to a locally installed
-# Indic font, e.g. "Bangla MN" / "Kohinoor Bangla" (macOS Bengali),
-# "Kannada MN" (macOS Kannada), or "Vrinda" / "Tunga" (Windows).
-COMPLEX_SCRIPT_FONT = "Nirmala UI"
+# The complex-script font must be one that is actually INSTALLED on the machine
+# that opens the .docx — an unavailable font (e.g. Windows-only "Nirmala UI" on a
+# Mac) is NOT substituted by WPS/Word and the Indic text renders broken. The
+# facilitator guides are opened in WPS on macOS, so we use per-script fonts that
+# ship with macOS. For a Windows audience, change these to "Nirmala UI" (covers
+# all scripts) or per-script "Vrinda"/"Tunga"/"Mangal".
+MACOS_INDIC_FONTS = {
+    (0x0980, 0x09FF): "Bangla MN",      # Bengali / Assamese
+    (0x0900, 0x097F): "Devanagari MN",  # Hindi, Marathi
+    (0x0C80, 0x0CFF): "Kannada MN",     # Kannada
+    (0x0B80, 0x0BFF): "Tamil MN",       # Tamil
+    (0x0C00, 0x0C7F): "Telugu MN",      # Telugu
+    (0x0A80, 0x0AFF): "Gujarati MN",    # Gujarati
+    (0x0B00, 0x0B7F): "Oriya MN",       # Odia
+    (0x0A00, 0x0A7F): "Gurmukhi MN",    # Punjabi
+    (0x0D00, 0x0D7F): "Malayalam MN",   # Malayalam
+}
+FALLBACK_INDIC_FONT = "Nirmala UI"
+
+
+def _pick_indic_font(texts) -> "str | None":
+    """Pick the font for the dominant Indian script across the translated text.
+    Returns None when there is no Indic text (English-only output)."""
+    counts: dict[str, int] = {}
+    for text in texts:
+        for ch in (text or ""):
+            o = ord(ch)
+            for (lo, hi), font in MACOS_INDIC_FONTS.items():
+                if lo <= o <= hi:
+                    counts[font] = counts.get(font, 0) + 1
+                    break
+    if not counts:
+        return None
+    return max(counts, key=counts.get)
 
 # Besides the font, bold/italic/size for complex scripts live in their OWN run
 # properties: w:bCs (bold), w:iCs (italic), w:szCs (size) — separate from the
@@ -253,10 +281,11 @@ def apply_translations(
             if not (has_border or has_drawing or has_pict or has_sectpr):
                 _delete_paragraph(paragraph)
 
-    # Fix Indic conjunct rendering (Bengali/Kannada/etc.) if the output carries
-    # any Indian-script text. No-op for English-only output.
-    if any(_has_indic(s.get("translated") or "") for s in segments):
-        _set_complex_script_font(doc, COMPLEX_SCRIPT_FONT)
+    # Fix Indic conjunct rendering + complex-script bold/italic/size if the
+    # output carries any Indian-script text. No-op for English-only output.
+    indic_font = _pick_indic_font(s.get("translated") or "" for s in segments)
+    if indic_font:
+        _set_complex_script_font(doc, indic_font)
 
     out = io.BytesIO()
     doc.save(out)
