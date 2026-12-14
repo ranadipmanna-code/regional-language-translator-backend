@@ -82,11 +82,16 @@ def _has_indic(text: str) -> bool:
 
 
 def _set_cs_font(rfonts, font: str) -> None:
-    """Set the complex-script font on a w:rFonts element, dropping any themed
-    cs value so the explicit font wins."""
-    rfonts.set(qn("w:cs"), font)
-    if rfonts.get(qn("w:cstheme")) is not None:
-        del rfonts.attrib[qn("w:cstheme")]
+    """Set the Indic font on the slots an app may use for Indian-script text —
+    w:hAnsi, w:eastAsia, w:cs — while LEAVING w:ascii alone so Latin/English
+    terms keep their original font. Crucial: WPS Office routes Bengali/Kannada to
+    the hAnsi slot, not the complex-script (cs) slot, so setting only w:cs has no
+    visible effect — hAnsi must be set too."""
+    for slot in ("w:hAnsi", "w:eastAsia", "w:cs"):
+        rfonts.set(qn(slot), font)
+    for themed in ("w:hAnsiTheme", "w:eastAsiaTheme", "w:cstheme"):
+        if rfonts.get(qn(themed)) is not None:
+            del rfonts.attrib[qn(themed)]
 
 
 def _ensure_rfonts(rpr):
