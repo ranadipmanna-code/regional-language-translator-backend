@@ -11,6 +11,7 @@ protect glossary terms -> sentence-aware chunk -> translate chunks -> reassemble
 """
 
 import asyncio
+import re
 
 import httpx
 
@@ -33,6 +34,15 @@ _DOC_CONCURRENCY = 4
 # On a paid plan (Pro 200/min, Business 1000/min) raise this number.
 _DOC_MAX_RPM = 50
 _DOC_MIN_INTERVAL = 60.0 / _DOC_MAX_RPM  # seconds between request dispatches
+
+# Paragraphs are PACKED into batches up to this many characters and sent as ONE
+# request, so an ~80-paragraph document becomes ~5 requests instead of ~80. This
+# is the fix for the old 429 / timeout failures: request count no longer scales
+# with paragraph count. A blank line separates paragraphs inside a batch and is
+# used to split the translation back apart; if the engine ever drops it and the
+# piece count doesn't match, that batch alone falls back to per-paragraph.
+_DOC_SEPARATOR = "\n\n"
+_DOC_SEPARATOR_SPLIT = re.compile(r"\n[ \t]*\n\s*")
 
 
 class _RateLimiter:
@@ -170,6 +180,84 @@ async def translate_many(
     return results
 
 
+def _pack_batches(paragraphs: list[str], limit: int, sep_len: int) -> list[list[int]]:
+    """
+    Greedily group consecutive paragraph positions so each group's joined length
+    (text + separators) stays under `limit`. A paragraph longer than `limit` on
+    its own becomes a solo batch — `_translate_one` sentence-chunks it.
+    `paragraphs` here are the NON-EMPTY paragraphs; positions index into that list.
+    """
+    batches: list[list[int]] = []
+    current: list[int] = []
+    current_len = 0
+    for i, para in enumerate(paragraphs):
+        plen = len(para)
+        if plen > limit:
+            if current:
+                batches.append(current)
+                current, current_len = [], 0
+            batches.append([i])
+            continue
+        added = plen + (sep_len if current else 0)
+        if current and current_len + added > limit:
+            batches.append(current)
+            current, current_len = [i], plen
+        else:
+            current.append(i)
+            current_len += added
+    if current:
+        batches.append(current)
+    return batches
+
+
+async def _translate_batch(
+    sarvam: SarvamClient,
+    http_client: httpx.AsyncClient,
+    semaphore: asyncio.Semaphore,
+    rate_limiter: "_RateLimiter | None",
+    paragraphs: list[str],
+    target_language_key: str,
+    style_key: str,
+    speaker_gender: str,
+    protect_terms: bool,
+) -> "list[str] | None":
+    """
+    Translate several short paragraphs in ONE engine request by joining them with
+    a blank line, then splitting the result back apart. Returns a list aligned to
+    `paragraphs`, or None if the engine mangled the separator and the piece count
+    no longer matches (the caller then retries this batch per-paragraph).
+    """
+    language = cfg.get_language(target_language_key)
+    style = cfg.get_style(style_key)
+
+    joined = _DOC_SEPARATOR.join(paragraphs)
+    mapping: dict[str, dict] = {}
+    source = joined
+    if protect_terms:
+        source, mapping = term_protection.protect(joined)
+
+    async with semaphore:
+        if rate_limiter is not None:
+            await rate_limiter.acquire()
+        translated = await sarvam.translate_chunk(
+            http_client,
+            text=source,
+            source_language_code=cfg.SOURCE_LANGUAGE_CODE,
+            target_language_code=language["code"],
+            model=style["model"],
+            mode=style["mode"],
+            speaker_gender=speaker_gender,
+        )
+
+    if mapping:
+        translated = term_protection.restore(translated, mapping, target_language_key)
+
+    parts = [p.strip() for p in _DOC_SEPARATOR_SPLIT.split(translated)]
+    if len(parts) == len(paragraphs):
+        return parts
+    return None  # misaligned -> caller falls back to per-paragraph for this batch
+
+
 async def translate_segments(
     client: SarvamClient,
     texts: list[str],
@@ -179,30 +267,71 @@ async def translate_segments(
     protect_terms: bool = True,
 ) -> list[str]:
     """
-    Translate a list of texts (document paragraphs) concurrently over one shared
-    connection, preserving order. Empty texts pass through unchanged.
+    Translate a list of texts (document paragraphs), preserving order. Empty texts
+    pass through unchanged.
+
+    Paragraphs are PACKED into a few batches (see _pack_batches) and each batch is
+    sent as a SINGLE engine request, so request count no longer scales with
+    paragraph count — this is what removes the old 429/timeout failures. The pace
+    limiter stays on as a cheap safety net; with ~5 requests per document it is
+    never the bottleneck.
     """
     if not cfg.is_supported_language(target_language_key):
         raise TranslationError(
             f"Unsupported target language: '{target_language_key}'.", status_code=400
         )
 
+    results: list[str] = list(texts)  # empties pass through unchanged
+    nonempty = [i for i, t in enumerate(texts) if t and t.strip()]
+    if not nonempty:
+        return results
+
+    paragraphs = [texts[i] for i in nonempty]
+    batches = _pack_batches(paragraphs, cfg.MAX_CHARS_PER_REQUEST, len(_DOC_SEPARATOR))
+
     semaphore = asyncio.Semaphore(_DOC_CONCURRENCY)
+    rate_limiter = _RateLimiter(_DOC_MIN_INTERVAL)
+
     try:
         async with httpx.AsyncClient() as http_client:
-            async def one(text: str) -> str:
-                if not text or not text.strip():
-                    return text
-                # No hard rate-limiter: translate quickly (like it did on the
-                # first working build) and let sarvam_service's retries ride out
-                # any transient 429.
-                out, _c, _p = await _translate_one(
-                    client, http_client, semaphore, text,
-                    target_language_key, style_key, speaker_gender, protect_terms,
-                    None,
-                )
-                return out
 
-            return list(await asyncio.gather(*(one(t) for t in texts)))
+            async def handle(positions: list[int]) -> None:
+                real = [nonempty[p] for p in positions]
+                paras = [texts[i] for i in real]
+
+                if len(real) == 1:
+                    # One paragraph (possibly long): full pipeline handles chunking.
+                    out, _c, _p = await _translate_one(
+                        client, http_client, semaphore, paras[0],
+                        target_language_key, style_key, speaker_gender,
+                        protect_terms, rate_limiter,
+                    )
+                    results[real[0]] = out
+                    return
+
+                parts = await _translate_batch(
+                    client, http_client, semaphore, rate_limiter, paras,
+                    target_language_key, style_key, speaker_gender, protect_terms,
+                )
+                if parts is not None:
+                    for i, part in zip(real, parts):
+                        results[i] = part
+                    return
+
+                # Alignment broke for this batch only -> translate each paragraph
+                # individually so paragraphs can never silently shift.
+                async def fallback(idx: int, para: str) -> None:
+                    out, _c, _p = await _translate_one(
+                        client, http_client, semaphore, para,
+                        target_language_key, style_key, speaker_gender,
+                        protect_terms, rate_limiter,
+                    )
+                    results[idx] = out
+
+                await asyncio.gather(*(fallback(i, p) for i, p in zip(real, paras)))
+
+            await asyncio.gather(*(handle(b) for b in batches))
     except SarvamError as exc:
         raise TranslationError(exc.message, status_code=exc.status_code or 502)
+
+    return results
