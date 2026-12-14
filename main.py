@@ -44,12 +44,10 @@ SARVAM_API_KEY = os.environ.get("SARVAM_API_KEY", "")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.1-flash-lite")
 
-# Which translation engine to use. Defaults to Gemini when a Gemini key is set
-# (an LLM translates a whole document in one call — fast, no per-paragraph rate
-# limit), otherwise falls back to Sarvam. Override with TRANSLATION_PROVIDER.
-PROVIDER = os.environ.get("TRANSLATION_PROVIDER", "").strip().lower() or (
-    "gemini" if GEMINI_API_KEY else "sarvam"
-)
+# Which translation engine to use. Defaults to Sarvam (Mayura). Set
+# TRANSLATION_PROVIDER=gemini to use Gemini instead (needs GEMINI_API_KEY and,
+# in practice, billing enabled on the Gemini project).
+PROVIDER = os.environ.get("TRANSLATION_PROVIDER", "sarvam").strip().lower()
 
 # Comma-separated list of allowed frontend origins, e.g.
 # "https://your-app.vercel.app,http://localhost:5173". "*" allows all.

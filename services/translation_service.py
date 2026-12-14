@@ -20,9 +20,12 @@ from utils import term_protection
 from utils.text_chunker import plan_chunks, reassemble
 
 # Max simultaneous requests to the engine. Text mode sends only a few chunks, so
-# it can go wider; documents send dozens of paragraphs, so they run narrower.
+# it can go wider; documents send dozens of paragraphs. We keep document
+# concurrency moderate so a big file finishes quickly (well under any HTTP
+# timeout), and rely on the patient, Retry-After-aware retries in
+# sarvam_service to recover from the occasional rate-limit blip.
 _CONCURRENCY = 5
-_DOC_CONCURRENCY = 2
+_DOC_CONCURRENCY = 4
 
 # Sarvam's free/Starter plan allows ~60 requests/minute per ACCOUNT. Document
 # mode makes one request per paragraph, so a big document easily exceeds that
@@ -185,16 +188,18 @@ async def translate_segments(
         )
 
     semaphore = asyncio.Semaphore(_DOC_CONCURRENCY)
-    rate_limiter = _RateLimiter(_DOC_MIN_INTERVAL)
     try:
         async with httpx.AsyncClient() as http_client:
             async def one(text: str) -> str:
                 if not text or not text.strip():
                     return text
+                # No hard rate-limiter: translate quickly (like it did on the
+                # first working build) and let sarvam_service's retries ride out
+                # any transient 429.
                 out, _c, _p = await _translate_one(
                     client, http_client, semaphore, text,
                     target_language_key, style_key, speaker_gender, protect_terms,
-                    rate_limiter,
+                    None,
                 )
                 return out
 
