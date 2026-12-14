@@ -20,8 +20,105 @@ import io
 import re
 
 from docx import Document
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
 
 SUPPORTED_EXTENSIONS = (".docx", ".pdf")
+
+# --- Complex-script (Indic) font fix ----------------------------------------
+# Facilitator-guide templates set the complex-script font (w:cs) to a Latin-only
+# font such as Verdana. Word/WPS then tries to shape Bengali/Kannada/Hindi/etc.
+# conjuncts with that Latin font and breaks them into visible gaps
+# ("কর্মস্থল" -> "কর্ মস্ থল"). The text is correct; only the font is wrong.
+# We repoint the complex-script slot at an Indic-capable font. The Latin slot
+# (ascii/hAnsi) is left alone, so kept-English terms (GenAI, ChatGPT) and all
+# bold / colour / heading formatting are untouched.
+#
+# "Nirmala UI" covers every major Indian script plus Latin and is the standard
+# Office Indic font (native on Windows, substituted on macOS). If Bengali ever
+# still renders with gaps on a given machine, change this to a locally installed
+# Indic font, e.g. "Bangla MN" / "Kohinoor Bangla" (macOS Bengali),
+# "Kannada MN" (macOS Kannada), or "Vrinda" / "Tunga" (Windows).
+COMPLEX_SCRIPT_FONT = "Nirmala UI"
+
+# Besides the font, bold/italic/size for complex scripts live in their OWN run
+# properties: w:bCs (bold), w:iCs (italic), w:szCs (size) — separate from the
+# Latin w:b / w:i / w:sz. Templates authored for English set only the Latin
+# ones, so bold headings and labels render bold in English but NOT in Bengali.
+# We mirror each Latin property onto its complex-script twin so formatting matches.
+_CS_MIRROR = (("w:b", "w:bCs"), ("w:i", "w:iCs"), ("w:sz", "w:szCs"))
+
+# Devanagari (0900) through Malayalam (0D7F) — all major Indian scripts.
+def _has_indic(text: str) -> bool:
+    return any(0x0900 <= ord(ch) <= 0x0DFF for ch in (text or ""))
+
+
+def _set_cs_font(rfonts, font: str) -> None:
+    """Set the complex-script font on a w:rFonts element, dropping any themed
+    cs value so the explicit font wins."""
+    rfonts.set(qn("w:cs"), font)
+    if rfonts.get(qn("w:cstheme")) is not None:
+        del rfonts.attrib[qn("w:cstheme")]
+
+
+def _ensure_rfonts(rpr):
+    rf = rpr.find(qn("w:rFonts"))
+    if rf is None:
+        rf = OxmlElement("w:rFonts")
+        rpr.insert(0, rf)
+    return rf
+
+
+def _mirror_cs(rpr) -> None:
+    """Copy each Latin run-property (b/i/sz) onto its complex-script twin
+    (bCs/iCs/szCs) so bold/italic/size apply to Indian-script text too."""
+    for latin, cs in _CS_MIRROR:
+        l = rpr.find(qn(latin))
+        if l is None:
+            continue
+        c = rpr.find(qn(cs))
+        if c is None:
+            c = OxmlElement(cs)
+            l.addnext(c)  # bCs directly follows b, iCs follows i, etc.
+        val = l.get(qn("w:val"))
+        if val is not None:
+            c.set(qn("w:val"), val)
+
+
+def _set_complex_script_font(doc: Document, font: str) -> None:
+    """Fix Indian-script rendering: point the complex-script font slot at `font`
+    (so conjuncts shape correctly instead of breaking into gaps) AND mirror
+    bold/italic/size onto the complex-script properties (so headings and bold
+    labels render bold in Bengali/Kannada/etc., matching the English)."""
+    styles_el = doc.styles.element
+    # styles + document defaults: font + formatting mirror
+    for rpr in styles_el.iter(qn("w:rPr")):
+        rf = rpr.find(qn("w:rFonts"))
+        if rf is not None:
+            _set_cs_font(rf, font)
+        _mirror_cs(rpr)
+    for rprdef in styles_el.iter(qn("w:rPrDefault")):
+        rpr = rprdef.find(qn("w:rPr"))
+        if rpr is not None:
+            _set_cs_font(_ensure_rfonts(rpr), font)
+            _mirror_cs(rpr)
+
+    # body: mirror formatting on every run-property block (runs + paragraph marks)
+    for rpr in doc.element.body.iter(qn("w:rPr")):
+        _mirror_cs(rpr)
+
+    # body: set the Indic font on every run that actually holds Indic text
+    def _font_fix(paragraphs):
+        for p in paragraphs:
+            for r in p.runs:
+                if _has_indic(r.text):
+                    _set_cs_font(_ensure_rfonts(r._element.get_or_add_rPr()), font)
+
+    _font_fix(doc.paragraphs)
+    for table in doc.tables:
+        for row in table.rows:
+            for cell in row.cells:
+                _font_fix(cell.paragraphs)
 
 
 class DocumentError(Exception):
@@ -155,6 +252,11 @@ def apply_translations(
             has_sectpr = pPr is not None and pPr.find(qn("w:sectPr")) is not None
             if not (has_border or has_drawing or has_pict or has_sectpr):
                 _delete_paragraph(paragraph)
+
+    # Fix Indic conjunct rendering (Bengali/Kannada/etc.) if the output carries
+    # any Indian-script text. No-op for English-only output.
+    if any(_has_indic(s.get("translated") or "") for s in segments):
+        _set_complex_script_font(doc, COMPLEX_SCRIPT_FONT)
 
     out = io.BytesIO()
     doc.save(out)
