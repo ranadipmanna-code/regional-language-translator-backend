@@ -32,6 +32,7 @@ from pydantic import BaseModel, Field
 from services.sarvam_service import SarvamClient, SarvamError
 from services import translation_service
 from services import document_service
+from services import gemini_service
 from utils import language_config as cfg
 from config import glossary
 
@@ -40,6 +41,15 @@ _DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.doc
 # --- Configuration from environment -----------------------------------------
 
 SARVAM_API_KEY = os.environ.get("SARVAM_API_KEY", "")
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.1-flash-lite")
+
+# Which translation engine to use. Defaults to Gemini when a Gemini key is set
+# (an LLM translates a whole document in one call — fast, no per-paragraph rate
+# limit), otherwise falls back to Sarvam. Override with TRANSLATION_PROVIDER.
+PROVIDER = os.environ.get("TRANSLATION_PROVIDER", "").strip().lower() or (
+    "gemini" if GEMINI_API_KEY else "sarvam"
+)
 
 # Comma-separated list of allowed frontend origins, e.g.
 # "https://your-app.vercel.app,http://localhost:5173". "*" allows all.
@@ -89,6 +99,32 @@ def get_client() -> SarvamClient:
         raise HTTPException(status_code=503, detail=exc.message)
 
 
+def _get_gemini() -> gemini_service.GeminiClient:
+    try:
+        return gemini_service.GeminiClient(GEMINI_API_KEY, GEMINI_MODEL)
+    except gemini_service.GeminiError as exc:
+        raise HTTPException(status_code=503, detail=exc.message)
+
+
+async def _translate_texts(texts: list[str], target_language_key: str, style: str,
+                           protect_terms: bool = True) -> list[str]:
+    """Translate a list of strings with the active provider, preserving order."""
+    if PROVIDER == "gemini":
+        client = _get_gemini()
+        try:
+            return await client.translate_texts(texts, target_language_key, style)
+        except gemini_service.GeminiError as exc:
+            raise HTTPException(status_code=exc.status_code or 502, detail=exc.message)
+    client = get_client()
+    try:
+        return await translation_service.translate_segments(
+            client, texts=texts, target_language_key=target_language_key,
+            style_key=style, protect_terms=protect_terms,
+        )
+    except translation_service.TranslationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+
+
 # --- Endpoints ---------------------------------------------------------------
 
 @app.get("/")
@@ -98,9 +134,12 @@ def root():
 
 @app.get("/api/health")
 def health():
+    key_configured = bool(GEMINI_API_KEY) if PROVIDER == "gemini" else bool(SARVAM_API_KEY)
     return {
         "status": "ok",
-        "api_key_configured": bool(SARVAM_API_KEY),
+        "provider": PROVIDER,
+        "model": GEMINI_MODEL if PROVIDER == "gemini" else "mayura:v1",
+        "api_key_configured": key_configured,
     }
 
 
@@ -127,19 +166,21 @@ async def translate(request: TranslateRequest):
     if not request.target_languages:
         raise HTTPException(status_code=400, detail="Select at least one target language.")
 
-    client = get_client()
-
-    try:
-        results = await translation_service.translate_many(
-            client,
-            text=request.text,
-            target_language_keys=request.target_languages,
-            style_key=request.style,
-            speaker_gender=request.speaker_gender,
-            protect_terms=request.protect_terms,
-        )
-    except translation_service.TranslationError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+    results = []
+    for key in request.target_languages:
+        translated = (await _translate_texts(
+            [request.text], key, request.style, request.protect_terms
+        ))[0]
+        language = cfg.get_language(key)
+        results.append({
+            "translated_text": translated,
+            "source_language": "English",
+            "target_language": language["english_name"],
+            "target_language_key": key,
+            "style": cfg.get_style(request.style)["label"],
+            "characters": len(request.text),
+            "chunks": 1,
+        })
 
     return {"results": results}
 
@@ -185,18 +226,10 @@ async def document_translate(
     except document_service.DocumentError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
 
-    client = get_client()
     originals = [s["original"] for s in segments]
-    try:
-        translations = await translation_service.translate_segments(
-            client,
-            texts=originals,
-            target_language_key=target_language,
-            style_key=style,
-            protect_terms=protect_terms,
-        )
-    except translation_service.TranslationError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+    translations = await _translate_texts(
+        originals, target_language, style, protect_terms
+    )
 
     for seg, translated in zip(segments, translations):
         seg["translated"] = translated
