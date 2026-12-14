@@ -19,9 +19,36 @@ from utils import language_config as cfg
 from utils import term_protection
 from utils.text_chunker import plan_chunks, reassemble
 
-# Max simultaneous requests to the engine, to respect rate limits while still
-# translating long documents quickly.
+# Max simultaneous requests to the engine. Text mode sends only a few chunks, so
+# it can go wider; documents send dozens of paragraphs, so they run narrower.
 _CONCURRENCY = 5
+_DOC_CONCURRENCY = 2
+
+# Sarvam's free/Starter plan allows ~60 requests/minute per ACCOUNT. Document
+# mode makes one request per paragraph, so a big document easily exceeds that
+# and gets HTTP 429. We cap the document request rate safely below the limit.
+# On a paid plan (Pro 200/min, Business 1000/min) raise this number.
+_DOC_MAX_RPM = 50
+_DOC_MIN_INTERVAL = 60.0 / _DOC_MAX_RPM  # seconds between request dispatches
+
+
+class _RateLimiter:
+    """Spaces out request dispatches so we never exceed a target requests/min."""
+
+    def __init__(self, min_interval: float):
+        self._min_interval = min_interval
+        self._lock = asyncio.Lock()
+        self._next = 0.0
+
+    async def acquire(self) -> None:
+        async with self._lock:
+            loop = asyncio.get_event_loop()
+            now = loop.time()
+            scheduled = max(now, self._next)
+            self._next = scheduled + self._min_interval
+            delay = scheduled - now
+        if delay > 0:
+            await asyncio.sleep(delay)
 
 
 class TranslationError(Exception):
@@ -40,10 +67,12 @@ async def _translate_one(
     style_key: str,
     speaker_gender: str,
     protect_terms: bool,
+    rate_limiter: "_RateLimiter | None" = None,
 ) -> tuple[str, int, int]:
     """
     Translate a single text. Returns (translated_text, chunk_count, protected_count).
     Uses a shared http client and semaphore so callers can batch many texts.
+    When a rate_limiter is given, each engine request is paced through it.
     """
     language = cfg.get_language(target_language_key)
     style = cfg.get_style(style_key)
@@ -60,6 +89,8 @@ async def _translate_one(
 
     async def run(piece: str) -> str:
         async with semaphore:
+            if rate_limiter is not None:
+                await rate_limiter.acquire()
             return await sarvam.translate_chunk(
                 http_client,
                 text=piece,
@@ -153,7 +184,8 @@ async def translate_segments(
             f"Unsupported target language: '{target_language_key}'.", status_code=400
         )
 
-    semaphore = asyncio.Semaphore(_CONCURRENCY)
+    semaphore = asyncio.Semaphore(_DOC_CONCURRENCY)
+    rate_limiter = _RateLimiter(_DOC_MIN_INTERVAL)
     try:
         async with httpx.AsyncClient() as http_client:
             async def one(text: str) -> str:
@@ -162,6 +194,7 @@ async def translate_segments(
                 out, _c, _p = await _translate_one(
                     client, http_client, semaphore, text,
                     target_language_key, style_key, speaker_gender, protect_terms,
+                    rate_limiter,
                 )
                 return out
 

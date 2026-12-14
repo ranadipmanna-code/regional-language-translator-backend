@@ -17,10 +17,20 @@ import httpx
 SARVAM_BASE_URL = "https://api.sarvam.ai"
 TRANSLATE_PATH = "/translate"
 
+import random
+
 # Status codes worth retrying (transient) vs. failing fast (client error).
 _RETRYABLE = {429, 500, 502, 503, 504}
-_MAX_RETRIES = 3
-_BACKOFF_SECONDS = 1.5
+# Rate limiting (429) on a big document needs patient retries, so we try several
+# times with growing backoff and honour any Retry-After the server sends.
+_MAX_RETRIES = 6
+_BACKOFF_BASE = 2.0
+_BACKOFF_CAP = 20.0
+
+
+def _backoff_delay(attempt: int) -> float:
+    """Exponential backoff with jitter: ~2, 4, 8, 16, 20, 20s (+ a little)."""
+    return min(_BACKOFF_BASE * (2 ** attempt), _BACKOFF_CAP) + random.uniform(0, 0.75)
 
 
 class SarvamError(Exception):
@@ -85,7 +95,7 @@ class SarvamClient:
                 )
             except httpx.RequestError as exc:
                 last_error = f"Network error contacting translation engine: {exc}"
-                await asyncio.sleep(_BACKOFF_SECONDS * (attempt + 1))
+                await asyncio.sleep(_backoff_delay(attempt))
                 continue
 
             if response.status_code == 200:
@@ -97,7 +107,13 @@ class SarvamClient:
 
             if response.status_code in _RETRYABLE:
                 last_error = f"Engine busy (HTTP {response.status_code})."
-                await asyncio.sleep(_BACKOFF_SECONDS * (attempt + 1))
+                # Prefer the server's Retry-After hint when rate-limited (429).
+                retry_after = response.headers.get("Retry-After", "")
+                if retry_after.strip().isdigit():
+                    delay = min(float(retry_after), 60.0)
+                else:
+                    delay = _backoff_delay(attempt)
+                await asyncio.sleep(delay)
                 continue
 
             # Non-retryable (400/403/422 etc.). Surface a clean message,
@@ -113,7 +129,12 @@ class SarvamClient:
                 status_code=response.status_code,
             )
 
-        raise SarvamError(f"Translation failed after retries: {last_error}")
+        raise SarvamError(
+            "The translation service is rate-limiting right now (too many requests "
+            "in a short time). Please wait a minute and try again — large documents "
+            "are more likely to hit this on the free tier.",
+            status_code=429,
+        )
 
 
 def _safe_detail(response: httpx.Response) -> str:

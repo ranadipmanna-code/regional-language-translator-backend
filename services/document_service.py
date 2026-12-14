@@ -108,11 +108,23 @@ def _set_paragraph_text(paragraph, text: str) -> None:
         paragraph.add_run(text)
 
 
-def apply_translations(working_docx: bytes, segments: list[dict]) -> bytes:
+def _delete_paragraph(paragraph) -> None:
+    """Remove a paragraph element from the document."""
+    element = paragraph._element
+    element.getparent().remove(element)
+    paragraph._p = paragraph._element = None
+
+
+def apply_translations(
+    working_docx: bytes, segments: list[dict], drop_empty: bool = True
+) -> bytes:
     """
     Write each segment's `translated` text into the matching paragraph of the
-    working DOCX and return the finished file. Paragraphs not in `segments`
-    (and empty translations) are left untouched.
+    working DOCX and return the finished file.
+
+    With drop_empty=True, blank spacer paragraphs are removed so the output has
+    no gaps. Paragraphs that carry a border (horizontal-rule dividers) are kept
+    even when empty, so real section dividers survive.
     """
     doc = Document(io.BytesIO(working_docx))
     by_index = {
@@ -124,6 +136,25 @@ def apply_translations(working_docx: bytes, segments: list[dict]) -> bytes:
     for index, translated in by_index.items():
         if translated and 0 <= index < len(paragraphs):
             _set_paragraph_text(paragraphs[index], translated)
+
+    if drop_empty:
+        from docx.oxml.ns import qn
+
+        for paragraph in list(doc.paragraphs):
+            if paragraph.text.strip():
+                continue
+            el = paragraph._element
+            pPr = el.find(qn("w:pPr"))
+            # Keep an empty paragraph if it carries anything structural:
+            #  - a border (horizontal-rule divider)
+            #  - a drawing/shape (e.g. the section divider lines, a logo anchor)
+            #  - a section break (sectPr) that defines page/header/footer layout
+            has_border = pPr is not None and pPr.find(qn("w:pBdr")) is not None
+            has_drawing = el.find(".//" + qn("w:drawing")) is not None
+            has_pict = el.find(".//" + qn("w:pict")) is not None
+            has_sectpr = pPr is not None and pPr.find(qn("w:sectPr")) is not None
+            if not (has_border or has_drawing or has_pict or has_sectpr):
+                _delete_paragraph(paragraph)
 
     out = io.BytesIO()
     doc.save(out)

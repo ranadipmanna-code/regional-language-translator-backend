@@ -101,13 +101,28 @@ def _tolerant_pattern(placeholder: str) -> re.Pattern:
         return re.compile(re.escape(placeholder))
     pre, num, post = m.groups()
     num_pattern = r"\s*".join(_digit_class(d) for d in num)
-    return re.compile(re.escape(pre) + r"\s*" + num_pattern + r"\s*" + re.escape(post))
+    # Any digit (ASCII or native) — used to stop "#1" matching inside "#12".
+    any_digit = r"[0-9೦-೯০-৯]"
+    # The closing delimiter is OPTIONAL: the engine sometimes drops it (turning
+    # "#0#" into "#0"). When it's absent we require the next character not to be
+    # a digit, so a shorter index can't match inside a longer one.
+    if post:
+        tail = r"(?:\s*" + re.escape(post) + r"|(?!" + any_digit + r"))"
+    else:
+        tail = r"(?!" + any_digit + r")"
+    return re.compile(re.escape(pre) + r"\s*" + num_pattern + tail)
+
+
+def _index_of(placeholder: str) -> int:
+    m = re.search(r"\d+", placeholder)
+    return int(m.group(0)) if m else 0
 
 
 def restore(text: str, mapping: dict[str, dict], language_key: str) -> str:
     """Replace placeholders with their final term values."""
-    for placeholder, info in mapping.items():
-        value = _target_value(info, language_key)
+    # Restore higher indices first so "#12" is handled before "#1".
+    for placeholder in sorted(mapping, key=_index_of, reverse=True):
+        value = _target_value(mapping[placeholder], language_key)
         pattern = _tolerant_pattern(placeholder)
         text = pattern.sub(lambda _m, value=value: value, text)
     return text
