@@ -25,6 +25,11 @@ from docx.oxml.ns import qn
 
 SUPPORTED_EXTENSIONS = (".docx", ".pdf")
 
+# Bump this whenever document_service changes, so /api/health shows which version
+# is actually running on the server. If health shows an older value than this,
+# the new code is NOT deployed yet.
+SERVICE_VERSION = "2026-12-15-formatting-v7"
+
 # --- Complex-script (Indic) font fix ----------------------------------------
 # Facilitator-guide templates set the complex-script font (w:cs) to a Latin-only
 # font such as Verdana. Word/WPS then tries to shape Bengali/Kannada/Hindi/etc.
@@ -224,18 +229,65 @@ def parse_document(data: bytes, filename: str) -> tuple[list[dict], bytes, str]:
     return segments, buffer.getvalue(), kind
 
 
+def _is_bold_run(run) -> bool:
+    rpr = run._element.find(qn("w:rPr"))
+    return rpr is not None and rpr.find(qn("w:b")) is not None
+
+
 def _set_paragraph_text(paragraph, text: str) -> None:
     """
-    Replace a paragraph's text while keeping its style and first-run formatting.
-    The paragraph style (Heading, List, Body) is paragraph-level, so it is
-    always preserved; only inline formatting on the first run is kept.
+    Replace a paragraph's text while keeping its style and run formatting.
+
+    Most paragraphs are uniformly formatted, so the translated text goes into the
+    first run (keeping its bold/italic/size) and the other runs are cleared; the
+    paragraph style (Heading, List, Body) and alignment are paragraph-level and
+    always survive.
+
+    The exception is an inline "bold label + normal body" paragraph — e.g.
+    "Chatgpt: Explain ...", "Task 1: Use ...", "Definition and Overview - ...".
+    There the leading run(s) are bold and the rest are not. Collapsing everything
+    into the first run would make the whole line bold (or whole line normal). So
+    we split the translated text at the label boundary (the ':' or '-' that ends
+    the label), keep the label in the bold run, and put the body in a normal run —
+    so the Bengali keeps the same inline bold the English had.
     """
-    if paragraph.runs:
-        paragraph.runs[0].text = text
-        for run in paragraph.runs[1:]:
-            run.text = ""
-    else:
+    runs = paragraph.runs
+    if not runs:
         paragraph.add_run(text)
+        return
+
+    text_runs = [r for r in runs if r.text and r.text.strip()] or runs
+    has_bold_prefix = _is_bold_run(text_runs[0]) and any(
+        not _is_bold_run(r) for r in text_runs
+    )
+
+    if has_bold_prefix:
+        orig_label = "".join(r.text for r in text_runs if _is_bold_run(r))
+        boundary = ":" if ":" in orig_label else ("-" if "-" in orig_label else None)
+        if boundary and boundary in text:
+            cut = text.index(boundary) + 1
+            label_text = text[:cut].strip()
+            body_text = text[cut:].strip()
+            bold_run = text_runs[0]
+            normal_run = next((r for r in text_runs if not _is_bold_run(r)), None)
+            bold_run.text = label_text
+            if normal_run is not None:
+                normal_run.text = (" " + body_text) if body_text else ""
+            for r in runs:
+                if r is not bold_run and r is not normal_run:
+                    r.text = ""
+            return
+
+    # Uniform paragraph: write into the first run that ACTUALLY HOLDS TEXT, not
+    # runs[0]. Word often starts a paragraph with an empty artifact run that has
+    # bold turned off (w:b=0); writing the translation there would override the
+    # paragraph style's bold and silently de-bold a heading. text_runs[0] is the
+    # first real run and carries the correct (style-inherited) formatting.
+    target = text_runs[0]
+    target.text = text
+    for run in runs:
+        if run is not target:
+            run.text = ""
 
 
 def _delete_paragraph(paragraph) -> None:
