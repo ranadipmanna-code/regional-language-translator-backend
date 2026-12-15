@@ -28,7 +28,7 @@ SUPPORTED_EXTENSIONS = (".docx", ".pdf")
 # Bump this whenever document_service changes, so /api/health shows which version
 # is actually running on the server. If health shows an older value than this,
 # the new code is NOT deployed yet.
-SERVICE_VERSION = "2026-12-15-formatting-v7"
+SERVICE_VERSION = "2026-12-15-pdf-v8"
 
 # --- Complex-script (Indic) font fix ----------------------------------------
 # Facilitator-guide templates set the complex-script font (w:cs) to a Latin-only
@@ -182,19 +182,82 @@ def _docx_segments(doc: Document) -> list[dict]:
     return segments
 
 
-def _pdf_to_docx(data: bytes) -> Document:
-    """Extract text from a PDF into a plain DOCX, one paragraph per text block."""
-    from pypdf import PdfReader
+_PDF_LABEL_RE = re.compile(r"^([^:–\-]{1,45}[:–\-])\s+(.*)$", re.S)
 
-    reader = PdfReader(io.BytesIO(data))
-    doc = Document()
-    for page in reader.pages:
-        text = page.extract_text() or ""
-        # Split into blocks on blank lines; collapse soft wraps within a block.
-        for block in re.split(r"\n\s*\n", text):
-            block = re.sub(r"\s+", " ", block).strip()
-            if block:
-                doc.add_paragraph(block)
+
+def _pdf_clear_runs(paragraph) -> None:
+    for r in list(paragraph.runs):
+        r._element.getparent().remove(r._element)
+
+
+def _pdf_to_docx(data: bytes) -> Document:
+    """
+    Convert a PDF to a FORMATTED DOCX, then reconstruct a bold/heading hierarchy.
+
+    pdf2docx keeps the text and images faithfully, but a PDF's fonts rarely encode
+    weight differences the converter can read — so it tends to flag everything (or
+    nothing) bold. We therefore drop the converter's unreliable bold and rebuild
+    structure from the text itself: the first short line becomes a centered title,
+    "N. ..." lines become headings, and "Label:" / "Label -" prefixes become bold
+    labels with a normal body. This is BEST-EFFORT — a PDF has no real structure,
+    so a .docx source is always more faithful.
+    """
+    import os
+    import tempfile
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    from pdf2docx import Converter
+
+    with tempfile.TemporaryDirectory() as td:
+        pdf_path = os.path.join(td, "in.pdf")
+        docx_path = os.path.join(td, "out.docx")
+        with open(pdf_path, "wb") as f:
+            f.write(data)
+        cv = Converter(pdf_path)
+        try:
+            cv.convert(docx_path)
+        finally:
+            cv.close()
+        doc = Document(docx_path)
+
+    def _set_style(p, name):
+        try:
+            p.style = doc.styles[name]
+        except KeyError:
+            pass
+
+    first_seen = False
+    for p in doc.paragraphs:
+        txt = re.sub(r"\s+", " ", p.text.replace("​", "")).strip()
+        if not txt:
+            continue
+        # Title: first substantial, short line -> centered Heading 1
+        if not first_seen and len(txt) < 70:
+            _pdf_clear_runs(p)
+            p.add_run(txt).bold = True
+            _set_style(p, "Heading 1")
+            p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            first_seen = True
+            continue
+        first_seen = True
+        # Numbered heading "N. Title" (short) -> Heading 2
+        if re.match(r"^\d+\.\s+\S", txt) and len(txt) < 80:
+            _pdf_clear_runs(p)
+            p.add_run(txt).bold = True
+            _set_style(p, "Heading 2")
+            continue
+        # Label prefix "Label:" / "Label -" (<=6 words) -> bold label + normal body
+        m = _PDF_LABEL_RE.match(txt)
+        if m and len(m.group(1).split()) <= 6:
+            label, body = m.group(1), m.group(2)
+            _pdf_clear_runs(p)
+            p.add_run(label + " ").bold = True
+            if body:
+                p.add_run(body)
+            continue
+        # Plain body: rebuild as one clean run (drops the converter's noisy bold)
+        _pdf_clear_runs(p)
+        p.add_run(txt)
+
     return doc
 
 
