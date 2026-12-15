@@ -138,6 +138,7 @@ def health():
         "provider": PROVIDER,
         "model": GEMINI_MODEL if PROVIDER == "gemini" else "mayura:v1",
         "api_key_configured": key_configured,
+        "doc_service_version": document_service.SERVICE_VERSION,
     }
 
 
