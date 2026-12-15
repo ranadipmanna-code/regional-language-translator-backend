@@ -64,13 +64,37 @@ KEEP_VERBATIM = [
     "slicer",
 ]
 
-# Force a specific per-language rendering (overrides KEEP_VERBATIM for that term).
-# Example:
-#   TERM_OVERRIDES = {
-#       "spreadsheet": {"kannada": "ಸ್ಪ್ರೆಡ್‌ಶೀಟ್", "bengali": "স্প্রেডশিট"},
-#   }
-# Keys must match language keys in utils/language_config.py (e.g. "kannada").
-TERM_OVERRIDES: dict[str, dict[str, str]] = {}
+# ============================================================================
+# PHRASE GLOSSARY / TRANSLATION MEMORY
+# ============================================================================
+# Pin the EXACT translation for a word or phrase, per language. Whenever the
+# phrase appears in a source document, the engine is bypassed and your pinned
+# translation is used verbatim — so recurring terms and labels come out the same,
+# correct way every time, in every document.
+#
+# This is the lever for "translate X exactly as Y". It works for multi-word
+# phrases too (matching is case-insensitive and handles simple plurals), and the
+# phrase keeps its position/formatting in the sentence.
+#
+# HOW TO ADD AN ENTRY
+#   "English phrase": {"<language key>": "<exact translation>", ...}
+# Language keys come from utils/language_config.py — currently "bengali" and
+# "kannada". Add a key only when you have the exact translation you want; a
+# language you leave out just falls back to the engine's translation.
+#
+# Grow this list as you review documents: each time the engine renders a term in
+# a way you want fixed, pin it here once and every future document uses it.
+TERM_OVERRIDES: dict[str, dict[str, str]] = {
+    # Provided exact translation:
+    "Definition and Overview": {"bengali": "সংজ্ঞা ও সারসংক্ষেপ"},
+
+    # --- Add your recurring terms/labels below, e.g.: -----------------------
+    # "Content Delivery":     {"bengali": "...", "kannada": "..."},
+    # "Example":              {"bengali": "...", "kannada": "..."},
+    # "Activity":             {"bengali": "...", "kannada": "..."},
+    # "Discussion":           {"bengali": "...", "kannada": "..."},
+    # "spreadsheet":          {"kannada": "ಸ್ಪ್ರೆಡ್‌ಶೀಟ್", "bengali": "স্প্রেডশিট"},
+}
 
 # Placeholder format used while a term is "in flight". {i} is the term index.
 # Short and symbol-wrapped so the translation engine leaves it alone. Restoration
