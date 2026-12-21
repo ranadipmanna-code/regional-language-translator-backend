@@ -28,7 +28,7 @@ SUPPORTED_EXTENSIONS = (".docx", ".pdf")
 # Bump this whenever document_service changes, so /api/health shows which version
 # is actually running on the server. If health shows an older value than this,
 # the new code is NOT deployed yet.
-SERVICE_VERSION = "2026-12-15-pdf-v8"
+SERVICE_VERSION = "2026-12-21-pdf-v9-template"
 
 # --- Complex-script (Indic) font fix ----------------------------------------
 # Facilitator-guide templates set the complex-script font (w:cs) to a Latin-only
@@ -190,6 +190,117 @@ def _pdf_clear_runs(paragraph) -> None:
         r._element.getparent().remove(r._element)
 
 
+def _relocate_template_graphics(doc: Document) -> None:
+    """
+    Fix broken pagination from PDF template chrome.
+
+    A branded PDF (e.g. Anudip facilitator guides) repeats decorative graphics on
+    every page — a logo band at the top, a curved banner at the bottom. pdf2docx
+    can only extract these as INLINE images dropped into the body text flow. Once
+    the text is translated (Bengali/Kannada run longer), the body reflows and those
+    fixed-position graphics get shoved into the middle of the document, stranding a
+    banner alone on an otherwise blank page with a large white gap.
+
+    A graphic that repeats on most pages is template chrome, not content, so we:
+      1. remove every inline copy from the body (and the now-empty paragraph), then
+      2. put it back where it belongs — a page HEADER (compact marks like a logo)
+         or FOOTER (wide decorative bands) — so it repeats correctly on every page
+         WITHOUT interrupting the text. A one-off image (a real diagram) appears
+         only once and is left untouched.
+    """
+    import hashlib
+    from collections import Counter
+
+    body = doc.element.body
+    part = doc.part
+
+    # Collect every body drawing with its embedded-image hash + display size.
+    found = []  # (drawing_el, hash, cx_emu, cy_emu, blob)
+    for d in list(body.iter(qn("w:drawing"))):
+        blip = d.find(".//" + qn("a:blip"))
+        rid = blip.get(qn("r:embed")) if blip is not None else None
+        ext = d.find(".//" + qn("wp:extent"))
+        cx = int(ext.get("cx")) if ext is not None and ext.get("cx") else 0
+        cy = int(ext.get("cy")) if ext is not None and ext.get("cy") else 0
+        h = blob = None
+        if rid:
+            try:
+                blob = part.related_parts[rid].blob
+                h = hashlib.md5(blob).hexdigest()
+            except Exception:
+                pass
+        found.append((d, h, cx, cy, blob))
+
+    counts = Counter(h for (_, h, *_rest) in found if h)
+    repeated = {h for h, c in counts.items() if c >= 3}  # on ≥3 pages => template
+    if not repeated:
+        return  # only one-off content images; leave them in place
+
+    # Keep one representative (blob + size) of each repeated graphic for re-placing.
+    rep = {}
+    for (_d, h, cx, cy, blob) in found:
+        if h in repeated and h not in rep and blob:
+            rep[h] = (blob, cx, cy)
+
+    # 1) Strip every inline copy (and its empty host paragraph) from the body.
+    for (d, h, _cx, _cy, _blob) in found:
+        if h not in repeated:
+            continue
+        run = d.getparent()
+        para = run.getparent() if run is not None else None
+        if run is not None and run.getparent() is not None:
+            run.getparent().remove(run)
+        if para is not None and para.tag == qn("w:p") and para.getparent() is not None:
+            has_text = any((t.text or "").strip() for t in para.findall(".//" + qn("w:t")))
+            has_more = para.find(".//" + qn("w:drawing")) is not None
+            if not has_text and not has_more:
+                para.getparent().remove(para)
+
+    # 2) Re-place each repeated graphic into the header (compact) or footer (band).
+    try:
+        import os
+        import tempfile
+        from docx.shared import Emu
+        from docx.enum.text import WD_ALIGN_PARAGRAPH
+
+        sec = doc.sections[0]
+        try:
+            content_w = sec.page_width - sec.left_margin - sec.right_margin
+        except Exception:
+            content_w = sec.page_width
+        tmp = tempfile.mkdtemp()
+        used = set()
+
+        def _place(blob, cx, cy, where, full):
+            container = sec.footer if where == "footer" else sec.header
+            container.is_linked_to_previous = False
+            para = container.paragraphs[0]
+            if where not in used:
+                para.text = ""  # clear the default empty run once per container
+                used.add(where)
+            path = os.path.join(tmp, hashlib.md5(blob).hexdigest()[:10] + ".img")
+            with open(path, "wb") as f:
+                f.write(blob)
+            run = para.add_run()
+            if full:
+                para.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                run.add_picture(path, width=content_w)
+            else:
+                para.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+                run.add_picture(path, width=Emu(cx) if cx else None)
+
+        for h, (blob, cx, cy) in rep.items():
+            aspect = (cx / cy) if cy else 99
+            # wide, thin band -> footer banner; compact mark -> header logo
+            if aspect >= 4:
+                _place(blob, cx, cy, "footer", full=True)
+            else:
+                _place(blob, cx, cy, "header", full=False)
+    except Exception:
+        # Re-placement is a bonus; the body is already clean either way.
+        pass
+
+
 def _pdf_to_docx(data: bytes) -> Document:
     """
     Convert a PDF to a FORMATTED DOCX, then reconstruct a bold/heading hierarchy.
@@ -253,10 +364,18 @@ def _pdf_to_docx(data: bytes) -> Document:
             p.add_run(label + " ").bold = True
             if body:
                 p.add_run(body)
+            p.alignment = WD_ALIGN_PARAGRAPH.LEFT
             continue
-        # Plain body: rebuild as one clean run (drops the converter's noisy bold)
+        # Plain body: rebuild as one clean run (drops the converter's noisy bold).
+        # Force LEFT alignment: pdf2docx often leaves paragraphs JUSTIFIED, which
+        # stretches short/untranslated lines into ugly edge-to-edge word gaps.
         _pdf_clear_runs(p)
         p.add_run(txt)
+        p.alignment = WD_ALIGN_PARAGRAPH.LEFT
+
+    # Lift repeated template graphics (logo/banner) out of the body flow and into
+    # the page header/footer, so they no longer strand on blank pages.
+    _relocate_template_graphics(doc)
 
     return doc
 
