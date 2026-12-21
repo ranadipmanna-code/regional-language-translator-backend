@@ -28,7 +28,7 @@ SUPPORTED_EXTENSIONS = (".docx", ".pdf")
 # Bump this whenever document_service changes, so /api/health shows which version
 # is actually running on the server. If health shows an older value than this,
 # the new code is NOT deployed yet.
-SERVICE_VERSION = "2026-12-21-pdf-v9-template"
+SERVICE_VERSION = "2026-12-21-pdf-v10-sections"
 
 # --- Complex-script (Indic) font fix ----------------------------------------
 # Facilitator-guide templates set the complex-script font (w:cs) to a Latin-only
@@ -214,6 +214,25 @@ def _relocate_template_graphics(doc: Document) -> None:
     body = doc.element.body
     part = doc.part
 
+    # --- 0) Flatten per-page sections --------------------------------------
+    # pdf2docx emits ONE Word section per PDF page (here: 8), each a "next page"
+    # break. Those forced breaks are the main cause of the blank/short pages: once
+    # translated text reflows, every section still starts on a fresh page, leaving
+    # a banner or a few lines stranded with white space below. We strip the
+    # intermediate section breaks (the sectPr stored in a paragraph's pPr) so the
+    # whole document becomes one continuous section; the final body-level sectPr
+    # (page size + margins) is kept as the single section definition.
+    for ppr in list(body.findall(".//" + qn("w:pPr"))):
+        sect = ppr.find(qn("w:sectPr"))
+        if sect is not None:
+            ppr.remove(sect)
+            host = ppr.getparent()  # the w:p that carried the section break
+            if host is not None and host.tag == qn("w:p") and host.getparent() is not None:
+                has_text = any((t.text or "").strip() for t in host.findall(".//" + qn("w:t")))
+                has_img = host.find(".//" + qn("w:drawing")) is not None
+                if not has_text and not has_img:
+                    host.getparent().remove(host)
+
     # Collect every body drawing with its embedded-image hash + display size.
     found = []  # (drawing_el, hash, cx_emu, cy_emu, blob)
     for d in list(body.iter(qn("w:drawing"))):
@@ -232,19 +251,38 @@ def _relocate_template_graphics(doc: Document) -> None:
         found.append((d, h, cx, cy, blob))
 
     counts = Counter(h for (_, h, *_rest) in found if h)
-    repeated = {h for h, c in counts.items() if c >= 3}  # on ≥3 pages => template
-    if not repeated:
+    EMU = 914400
+
+    def _is_band(cx, cy):
+        # wide, thin, page-spanning strip => decorative banner/divider
+        return cy and (cx / cy) >= 4 and cx >= int(4.5 * EMU)
+
+    # A graphic is template chrome if it repeats on several pages (logo/banner) OR
+    # is a wide decorative band by shape (covers banners that don't byte-match
+    # across pages, so the fix isn't tied to one specific document).
+    strip_h = {h for h, c in counts.items() if c >= 3}  # repeats on ≥3 pages
+    strip_el = set()
+    for (d, h, cx, cy, _blob) in found:
+        if (h in strip_h) or _is_band(cx, cy):
+            strip_el.add(id(d))
+
+    def _is_template(d, h, cx, cy):
+        return id(d) in strip_el
+
+    if not strip_el:
         return  # only one-off content images; leave them in place
 
-    # Keep one representative (blob + size) of each repeated graphic for re-placing.
+    # Keep one representative (blob + size) per distinct template graphic.
     rep = {}
-    for (_d, h, cx, cy, blob) in found:
-        if h in repeated and h not in rep and blob:
-            rep[h] = (blob, cx, cy)
+    for (d, h, cx, cy, blob) in found:
+        if _is_template(d, h, cx, cy) and blob:
+            key = h or id(d)
+            if key not in rep:
+                rep[key] = (blob, cx, cy)
 
     # 1) Strip every inline copy (and its empty host paragraph) from the body.
-    for (d, h, _cx, _cy, _blob) in found:
-        if h not in repeated:
+    for (d, h, cx, cy, _blob) in found:
+        if not _is_template(d, h, cx, cy):
             continue
         run = d.getparent()
         para = run.getparent() if run is not None else None
@@ -256,7 +294,20 @@ def _relocate_template_graphics(doc: Document) -> None:
             if not has_text and not has_more:
                 para.getparent().remove(para)
 
-    # 2) Re-place each repeated graphic into the header (compact) or footer (band).
+    # 1b) Collapse runs of consecutive blank paragraphs left behind, so leftover
+    #     whitespace doesn't push content onto half-empty pages.
+    prev_blank = False
+    for p in list(body.findall(qn("w:p"))):
+        is_blank = (
+            not any((t.text or "").strip() for t in p.findall(".//" + qn("w:t")))
+            and p.find(".//" + qn("w:drawing")) is None
+        )
+        if is_blank and prev_blank and p.getparent() is not None:
+            p.getparent().remove(p)
+            continue
+        prev_blank = is_blank
+
+    # 2) Re-place each template graphic into the header (compact) or footer (band).
     try:
         import os
         import tempfile
