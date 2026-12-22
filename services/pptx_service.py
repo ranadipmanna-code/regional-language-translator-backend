@@ -205,6 +205,26 @@ def parse(data: bytes):
     return segments, data
 
 
+def _strip_text_reflections(prs) -> None:
+    """Remove the <a:reflection> effect from text shapes. Some slide templates
+    (e.g. Anudip's) put a reflection on heading boxes — a faint, flipped copy of
+    the text below it. On the English deck it blends in; once translated it reads
+    as a ghost/duplicate under every heading, so we drop it from text shapes
+    (pictures keep their effects)."""
+    for slide in prs.slides:
+        for sh in _walk_shapes(slide.shapes):
+            if not sh.has_text_frame:
+                continue
+            spPr = sh._element.find(_pqn("p:spPr"))
+            if spPr is None:
+                continue
+            eff = spPr.find(_pqn("a:effectLst"))
+            if eff is None:
+                continue
+            for refl in eff.findall(_pqn("a:reflection")):
+                eff.remove(refl)
+
+
 def apply(working: bytes, segments: list[dict]) -> bytes:
     """Write translations back into the deck and return the finished pptx."""
     prs = Presentation(io.BytesIO(working))
@@ -222,6 +242,7 @@ def apply(working: bytes, segments: list[dict]) -> bytes:
             _set_para(para, translated)
         i += 1
 
+    _strip_text_reflections(prs)
     out = io.BytesIO()
     prs.save(out)
     return out.getvalue()
