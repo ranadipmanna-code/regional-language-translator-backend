@@ -28,7 +28,7 @@ SUPPORTED_EXTENSIONS = (".docx", ".pdf")
 # Bump this whenever document_service changes, so /api/health shows which version
 # is actually running on the server. If health shows an older value than this,
 # the new code is NOT deployed yet.
-SERVICE_VERSION = "2026-12-22-pptx-v12"
+SERVICE_VERSION = "2026-12-22-pptx-v13-noghost"
 
 # --- Complex-script (Indic) font fix ----------------------------------------
 # Facilitator-guide templates set the complex-script font (w:cs) to a Latin-only
