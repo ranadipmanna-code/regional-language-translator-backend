@@ -256,10 +256,20 @@ def document_download(request: DocumentDownloadRequest):
     except document_service.DocumentError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
 
+    # PowerPoint in -> PowerPoint out; everything else -> DOCX.
+    from services import pptx_service
+
+    is_pptx = pptx_service.is_pptx(request.filename or "", result)
+    ext = "pptx" if is_pptx else "docx"
+    mime = (
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        if is_pptx
+        else _DOCX_MIME
+    )
     stem = (request.filename or "document").rsplit(".", 1)[0]
-    out_name = f"{stem}-translated.docx"
+    out_name = f"{stem}-translated.{ext}"
     return StreamingResponse(
         iter([result]),
-        media_type=_DOCX_MIME,
+        media_type=mime,
         headers={"Content-Disposition": f'attachment; filename="{out_name}"'},
     )
