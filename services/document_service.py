@@ -28,7 +28,7 @@ SUPPORTED_EXTENSIONS = (".docx", ".pdf")
 # Bump this whenever document_service changes, so /api/health shows which version
 # is actually running on the server. If health shows an older value than this,
 # the new code is NOT deployed yet.
-SERVICE_VERSION = "2026-12-21-pdf-v10-sections"
+SERVICE_VERSION = "2026-12-22-fmt-v11-inline-tags"
 
 # --- Complex-script (Indic) font fix ----------------------------------------
 # Facilitator-guide templates set the complex-script font (w:cs) to a Latin-only
@@ -166,16 +166,70 @@ class DocumentError(Exception):
         self.status_code = status_code
 
 
+# ---------------------------------------------------------------------------
+# Inline-formatting tags
+#
+# A paragraph's bold/italic/highlighted words only live in its RUNS. If we send
+# the plain paragraph text to the translator, that information is gone and can't
+# be recovered from the translated string (we can't know which translated words
+# were the bold ones). So we serialise the runs into a lightly tagged string —
+# <b>bold</b>, <i>italic</i>, <h>highlighted</h> — translate THAT (instructing
+# the engine to keep the tags around the same words), then rebuild the runs from
+# the tagged translation. Plain paragraphs produce no tags and behave as before.
+# ---------------------------------------------------------------------------
+_MARKUP_TAG_RE = re.compile(r"</?([bih])>")
+# Broader: also catches bracket-less fragments (<b, </h) an engine may mangle,
+# used only when cleaning up a translation whose tags didn't parse.
+_MARKUP_STRIP_RE = re.compile(r"</?[bih]>?")
+
+
+def _run_fmt(run) -> tuple:
+    """(highlight, bold, italic) booleans for a run."""
+    from docx.enum.text import WD_COLOR_INDEX
+
+    hl = run.font.highlight_color
+    highlighted = hl is not None and hl != WD_COLOR_INDEX.AUTO
+    return (highlighted, bool(run.bold), bool(run.italic))
+
+
+def _serialize_runs(paragraph) -> str:
+    """Turn a paragraph's runs into a tag-annotated string. Adjacent runs with
+    the same formatting are merged so we don't emit redundant tags."""
+    merged: list[list] = []  # [flags, text]
+    for r in paragraph.runs:
+        if not r.text:
+            continue
+        f = _run_fmt(r)
+        if merged and merged[-1][0] == f:
+            merged[-1][1] += r.text
+        else:
+            merged.append([f, r.text])
+    out = []
+    for (h, b, i), t in merged:
+        open_t = close_t = ""
+        if h:
+            open_t += "<h>"; close_t = "</h>" + close_t
+        if b:
+            open_t += "<b>"; close_t = "</b>" + close_t
+        if i:
+            open_t += "<i>"; close_t = "</i>" + close_t
+        out.append(open_t + t + close_t)
+    return "".join(out).strip() if out else paragraph.text.strip()
+
+
 def _docx_segments(doc: Document) -> list[dict]:
-    """Collect non-empty paragraphs with their absolute index and style."""
+    """Collect non-empty paragraphs with their absolute index and style.
+
+    `original` carries inline-formatting tags (<b>/<i>/<h>) so bold, italic and
+    highlighted spans survive translation; plain paragraphs are unchanged.
+    """
     segments = []
     for i, p in enumerate(doc.paragraphs):
-        text = p.text.strip()
-        if text:
+        if p.text.strip():
             segments.append(
                 {
                     "index": i,
-                    "original": text,
+                    "original": _serialize_runs(p),
                     "style": p.style.name if p.style else "",
                 }
             )
@@ -467,9 +521,99 @@ def _is_bold_run(run) -> bool:
     return rpr is not None and rpr.find(qn("w:b")) is not None
 
 
+def _parse_markup(s: str):
+    """Parse an inline-tagged string into [(text, (h, b, i)), ...].
+
+    Returns None if the tags are malformed/unbalanced, so the caller can fall
+    back to the plain-text path instead of leaking stray tags into the output.
+    """
+    spans = []
+    stack = []
+    pos = 0
+
+    def flags():
+        return ("h" in stack, "b" in stack, "i" in stack)
+
+    for m in _MARKUP_TAG_RE.finditer(s):
+        chunk = s[pos:m.start()]
+        if chunk:
+            spans.append((chunk, flags()))
+        tag = m.group(1)
+        closing = m.group(0)[1] == "/"
+        if closing:
+            if not stack or tag not in stack:
+                return None  # unbalanced close
+            # pop to the matching tag (tolerate mild mis-nesting)
+            while stack and stack[-1] != tag:
+                stack.pop()
+            if stack:
+                stack.pop()
+        else:
+            stack.append(tag)
+        pos = m.end()
+    tail = s[pos:]
+    if tail:
+        spans.append((tail, flags()))
+    if stack:
+        return None  # unclosed tag
+    # merge adjacent spans with identical flags
+    merged = []
+    for text, f in spans:
+        if merged and merged[-1][1] == f:
+            merged[-1][0] += text
+        else:
+            merged.append([text, f])
+    return [(t, f) for t, f in merged if t]
+
+
+def _apply_markup(paragraph, text: str) -> bool:
+    """Rebuild a paragraph's runs from an inline-tagged translation. Returns
+    False (leaving the paragraph untouched) if the tags don't parse, so the
+    caller can fall back to the plain-text heuristic."""
+    from docx.enum.text import WD_COLOR_INDEX
+
+    spans = _parse_markup(text)
+    if not spans:
+        return False
+
+    # Preserve base size/font and the original highlight colour.
+    text_runs = [r for r in paragraph.runs if r.text and r.text.strip()] or paragraph.runs
+    base = text_runs[0] if text_runs else None
+    base_size = base.font.size if base is not None else None
+    base_name = base.font.name if base is not None else None
+    hl_color = None
+    for r in paragraph.runs:
+        c = r.font.highlight_color
+        if c is not None and c != WD_COLOR_INDEX.AUTO:
+            hl_color = c
+            break
+    if hl_color is None:
+        hl_color = WD_COLOR_INDEX.YELLOW
+
+    for r in list(paragraph.runs):
+        r._element.getparent().remove(r._element)
+
+    for content, (h, b, i) in spans:
+        run = paragraph.add_run(content)
+        if base_size is not None:
+            run.font.size = base_size
+        if base_name:
+            run.font.name = base_name
+        run.bold = True if b else None  # None => inherit style (keeps headings bold)
+        run.italic = True if i else None
+        if h:
+            run.font.highlight_color = hl_color
+    return True
+
+
 def _set_paragraph_text(paragraph, text: str) -> None:
     """
     Replace a paragraph's text while keeping its style and run formatting.
+
+    If the translation carries inline-formatting tags (<b>/<i>/<h>), rebuild the
+    runs from them so bold/italic/highlight land on the right words. Otherwise
+    (or if the tags are malformed) strip any stray tags and use the plain-text
+    path below.
 
     Most paragraphs are uniformly formatted, so the translated text goes into the
     first run (keeping its bold/italic/size) and the other runs are cleared; the
@@ -484,6 +628,12 @@ def _set_paragraph_text(paragraph, text: str) -> None:
     the label), keep the label in the bold run, and put the body in a normal run —
     so the Bengali keeps the same inline bold the English had.
     """
+    # Preferred path: inline-formatting tags carried through translation.
+    if _MARKUP_TAG_RE.search(text):
+        if _apply_markup(paragraph, text):
+            return
+        text = _MARKUP_STRIP_RE.sub("", text)  # malformed -> drop tags, continue
+
     runs = paragraph.runs
     if not runs:
         paragraph.add_run(text)
