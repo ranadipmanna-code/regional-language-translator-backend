@@ -64,15 +64,33 @@ class GeminiClient:
     def _system_prompt(self, language_name: str, style_label: str, style_desc: str) -> str:
         terms = ", ".join(glossary.KEEP_VERBATIM)
         return (
-            f"You are an expert translator into {language_name}. You will receive a "
-            f"JSON array of English strings. Translate each string into natural, fluent "
-            f"{language_name}.\n"
-            f"Tone: {style_label} — {style_desc} Preserve the meaning, tone, emotion and "
-            f"flow of every string so it reads as a skilled native {language_name} writer "
-            f"would put it, not a word-for-word machine translation.\n"
+            f"You are an expert LOCALIZER into {language_name} — not a literal "
+            f"translator. You will receive a JSON array of English strings from a "
+            f"training/course deck. Your job is transcreation: make each string read as "
+            f"if a skilled native {language_name} speaker wrote it from scratch.\n"
+            f"CORE PRINCIPLE (balanced): First understand the full meaning and context "
+            f"of a string, then express it the way a native {language_name} speaker would "
+            f"actually say or write it — natural word order, idiom and phrasing — NOT a "
+            f"word-by-word rendering of the English. Restructure sentences freely for a "
+            f"natural flow. BUT stay faithful: never change or add facts, numbers, names "
+            f"or steps, never drop information and never invent any. Natural, yet "
+            f"accurate — a balance, not a loose paraphrase.\n"
+            f"HEADINGS & LABELS: short titles, headings, section headers and term labels "
+            f"(a few words, not a full sentence) must be rendered PRECISELY, accurately "
+            f"and consistently — use the standard correct term and do NOT creatively "
+            f"reword them. Only full sentences and paragraphs get the natural "
+            f"transcreation above.\n"
+            f"VOCABULARY: prefer the natural everyday {language_name} word for a common "
+            f"concept over a transliteration of the English (for example, in Bengali "
+            f"'industry' becomes 'শিল্প', not 'ইন্ডাস্ট্রি'; 'management' becomes "
+            f"'ব্যবস্থাপনা'). Apply the equivalent natural-vocabulary rule for whatever "
+            f"{language_name} is.\n"
+            f"Tone/register: {style_label} — {style_desc} Use the polite, respectful "
+            f"register a native {language_name} trainer would use with adult learners.\n"
             f"Keep the following terms EXACTLY in English (do not translate or "
-            f"transliterate them): {terms}. Also keep in English any other product names, "
-            f"tool names, software/UI labels, AI/ML technical terms, and model names.\n"
+            f"transliterate them): {terms}. Also keep in English any genuine product "
+            f"names, tool names, software/UI labels, AI/ML technical terms, and model "
+            f"names.\n"
             f"FORMATTING TAGS: some strings contain inline tags — <b>…</b> marks bold "
             f"text, <i>…</i> italic, <h>…</h> highlighted text. These mark words that "
             f"must keep that formatting in {language_name}. Rules: (1) keep every tag "
@@ -93,7 +111,7 @@ class GeminiClient:
             "contents": [{"role": "user", "parts": [{"text": user_text}]}],
             "generationConfig": {
                 "responseMimeType": "application/json",
-                "temperature": 0.3,
+                "temperature": 0.4,
             },
         }
         headers = {"x-goog-api-key": self._api_key, "Content-Type": "application/json"}
