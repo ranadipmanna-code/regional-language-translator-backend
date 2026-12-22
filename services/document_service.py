@@ -28,7 +28,7 @@ SUPPORTED_EXTENSIONS = (".docx", ".pdf")
 # Bump this whenever document_service changes, so /api/health shows which version
 # is actually running on the server. If health shows an older value than this,
 # the new code is NOT deployed yet.
-SERVICE_VERSION = "2026-12-22-fmt-v11-inline-tags"
+SERVICE_VERSION = "2026-12-22-pptx-v12"
 
 # --- Complex-script (Indic) font fix ----------------------------------------
 # Facilitator-guide templates set the complex-script font (w:cs) to a Latin-only
@@ -492,6 +492,17 @@ def parse_document(data: bytes, filename: str) -> tuple[list[dict], bytes, str]:
     segment indices, so translations can be written back later.
     """
     name = (filename or "").lower()
+
+    # PowerPoint: translate in place (slides keep their layout, images, shapes).
+    from services import pptx_service
+
+    if pptx_service.is_pptx(filename, data):
+        try:
+            segments, working = pptx_service.parse(data)
+        except ValueError as exc:
+            raise DocumentError(str(exc))
+        return segments, working, "pptx"
+
     if name.endswith(".docx"):
         try:
             doc = Document(io.BytesIO(data))
@@ -505,7 +516,7 @@ def parse_document(data: bytes, filename: str) -> tuple[list[dict], bytes, str]:
             raise DocumentError("Could not read text from that PDF.")
         kind = "pdf"
     else:
-        raise DocumentError("Please upload a .docx or .pdf file.")
+        raise DocumentError("Please upload a .pptx, .docx or .pdf file.")
 
     segments = _docx_segments(doc)
     if not segments:
@@ -690,7 +701,14 @@ def apply_translations(
     With drop_empty=True, blank spacer paragraphs are removed so the output has
     no gaps. Paragraphs that carry a border (horizontal-rule dividers) are kept
     even when empty, so real section dividers survive.
+
+    A PowerPoint working file is detected and translated in place instead.
     """
+    from services import pptx_service
+
+    if pptx_service.is_pptx("", working_docx):
+        return pptx_service.apply(working_docx, segments)
+
     doc = Document(io.BytesIO(working_docx))
     by_index = {
         int(s["index"]): (s.get("translated") or "")
